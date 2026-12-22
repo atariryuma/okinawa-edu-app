@@ -1155,7 +1155,7 @@ function showQ(){
     area.querySelector('#again').addEventListener('click',()=>startQuiz(quizMode));
     area.querySelector('#back').addEventListener('click',()=>renderQuiz());
     const rc=area.querySelector('.result');if(rc){rc.setAttribute('role','status');rc.tabIndex=-1;try{rc.focus({preventScroll:true});}catch(_){}} // 完走画面もスクリーンリーダーに通知＋フォーカス移動（各採点面と同挙動・最重要画面の見落とし防止）
-    srSay('セット完了。'+sCorrect+'問中'+sAnswered+'問解答、正答率'+pct+'パーセント。');
+    srSay('セット完了。'+sAnswered+'問中'+sCorrect+'問正解、正答率'+pct+'パーセント。');
     try{window.scrollTo(0,0);}catch(_){}
     renderHome();if(gSignedIn)cloudSync();return;
   }
