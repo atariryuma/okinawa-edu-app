@@ -57,7 +57,8 @@ const localStorageStub = {
 const windowStub = { addEventListener(){}, removeEventListener(){}, scrollTo(){}, matchMedia: () => ({ matches:false, addEventListener(){}, addListener(){} }) };
 const navigatorStub = { platform:'Test', maxTouchPoints:0, userAgent:'node', vibrate(){} };
 const locationStub = { href:'http://localhost/', reload(){}, origin:'http://localhost' };
-const fetchStub = () => Promise.resolve({ ok:true, json:()=>Promise.resolve([]), text:()=>Promise.resolve('[]') });
+let fetchImpl = () => Promise.resolve({ ok:true, json:()=>Promise.resolve([]), text:()=>Promise.resolve('[]') }); // 同期のテストで差し替える
+const fetchStub = (...a) => fetchImpl(...a);
 
 // ---- 実コードを評価し、テスト対象の関数とstoreアクセサを取り出す ----
 const EXPORTS = [
@@ -65,11 +66,11 @@ const EXPORTS = [
   'stateOf','isDue','isWeak','isMastered','getCard','dueList','bucketShuffle','dailyCount',
   'bmKey','isBM','toggleBM','bmCount','pushRecent','lastAct','ymdNum','esc','shuffle','orderShuffle',
   'examDaysLeft','todayISO','norm','pruneDailyDone','filterNetErr','saveGTok','loadGTok','clearGTok','load',
-  'touchStreak','rebuildQuestions','elogMailUrl',
+  'touchStreak','rebuildQuestions','elogMailUrl','markEdit','restoreBackup','cloudSync',
 ];
 const exposeSrc = '\n;return {' +
   EXPORTS.map(n => `${n}:(typeof ${n}!=='undefined'?${n}:undefined)`).join(',') +
-  `,__setStore:(s)=>{store=s},__getStore:()=>store,__setQuestions:(q)=>{QUESTIONS=q},__getQuestions:()=>QUESTIONS,__setBase:(q)=>{BASE_QUESTIONS=q},__setCommunity:(q)=>{COMMUNITY_QUESTIONS=q}};`;
+  `,__setStore:(s)=>{store=s},__getStore:()=>store,__setQuestions:(q)=>{QUESTIONS=q},__getQuestions:()=>QUESTIONS,__setBase:(q)=>{BASE_QUESTIONS=q},__setCommunity:(q)=>{COMMUNITY_QUESTIONS=q},__setToken:(t)=>{accessToken=t}};`;
 
 let APP;
 try {
@@ -534,8 +535,69 @@ section('rebuildQuestions: 公式>共有>自作の優先・不正除外');
   APP.__setBase([]);APP.__setCommunity([]);APP.rebuildQuestions(); // 後続テストへの汚染を防ぐ
 }
 
+// =========================== 外した・消したものが同期で戻らない ===========================
+section('mergeStore: 外した付箋・消した問題・自己チェック・下書きが復活しない');
+{
+  const T=Date.now()-100000;
+  const st=o=>Object.assign({cards:{},bookmarks:[],recent:[]},o);
+  const uq=(id,mtime,q)=>({id,type:'qa',q:q||'問',a:'答',mtime});
+  const both=(x,y,f)=>[APP.mergeStore(x,y),APP.mergeStore(y,x)].every(f); // どちらの端末から同期しても同じ結果
+  ok('外した付箋は戻らない', both(st({edits:{'bm:q:a':T+1}}),st({bookmarks:['q:a','q:b'],edits:{'bm:q:a':T}}),m=>eq(m.bookmarks,['q:b'])));
+  ok('時刻の無い旧データが相手でも、外した付箋は戻らない', both(st({edits:{'bm:q:a':T}}),st({bookmarks:['q:a']}),m=>eq(m.bookmarks,[])));
+  ok('外した後に別の端末で付け直した付箋は残る', both(st({edits:{'bm:q:a':T}}),st({bookmarks:['q:a'],edits:{'bm:q:a':T+1}}),m=>eq(m.bookmarks,['q:a'])));
+  ok('削除した自作問題は戻らない', both(st({userQuestions:[],edits:{'uq:u1':T}}),st({userQuestions:[uq('u1',T-5),uq('u2',T-5)]}),m=>eq(m.userQuestions.map(q=>q.id),['u2'])));
+  ok('削除より後に編集した自作問題は残る', both(st({userQuestions:[],edits:{'uq:u1':T}}),st({userQuestions:[uq('u1',T+5)]}),m=>m.userQuestions.length===1));
+  ok('外した自己チェックは戻らない（ほかは残る）', both(st({ronbunChecks:{t:{0:false,1:true}},edits:{'rc:0:t':T+1}}),st({ronbunChecks:{t:{0:true,2:true}},edits:{'rc:0:t':T}}),m=>!m.ronbunChecks.t[0]&&m.ronbunChecks.t[1]&&m.ronbunChecks.t[2]));
+  ok('消去した下書きは戻らない', both(st({ronbunDrafts:{},edits:{'rd:t':T}}),st({ronbunDrafts:{t:'古い答案'},edits:{'rd:t':1}}),m=>!('t' in m.ronbunDrafts)));
+  ok('消去の後に書いた下書きは残る', both(st({ronbunDrafts:{},edits:{'rd:t':T}}),st({ronbunDrafts:{t:'新しい答案'},edits:{'rd:t':T+1}}),m=>m.ronbunDrafts.t==='新しい答案'));
+  ok('時刻の分からない下書きは消さない', both(st({ronbunDrafts:{},edits:{'rd:t':T}}),st({ronbunDrafts:{t:'旧版で書いた答案'}}),m=>m.ronbunDrafts.t==='旧版で書いた答案'));
+  ok('未来の時刻（時計ズレ/改竄）は勝者にしない', both(st({edits:{'bm:q:a':Date.now()+30*86400000}}),st({bookmarks:['q:a'],edits:{'bm:q:a':T}}),m=>eq(m.bookmarks,['q:a'])));
+  ok('壊れた edits でも落ちない', both(st({edits:'x'}),st({bookmarks:['q:a'],edits:{'bm:q:a':'<img>'}}),m=>eq(m.bookmarks,['q:a'])&&eq(m.edits,{})));
+  // 画面の操作
+  freshStore({bookmarks:['q:a']});APP.toggleBM('q','a');
+  ok('付箋の付け外しで時刻を記録する', APP.__getStore().edits['bm:q:a']>0);
+  // 控えからの復元は、後で消したものも戻す。その後の同期でも残る
+  const cur=st({ronbunDrafts:{},userQuestions:[],edits:{'bm:q:a':T,'uq:u1':T,'rd:t':T}});
+  const back=APP.restoreBackup(cur,APP.sanitizeImport({cards:{},bookmarks:['q:a'],userQuestions:[uq('u1',T-5)],ronbunDrafts:{t:'控えの答案'}}));
+  ok('控えから復元すると、消したものも戻り、同期の後も残る', [back,APP.mergeStore(back,cur),APP.mergeStore(cur,back)].every(m=>eq(m.bookmarks,['q:a'])&&m.userQuestions.length===1&&m.ronbunDrafts.t==='控えの答案'));
+  // 旧版の下書きに最古の時刻が付く
+  memStore['okinawa_edu_app_v3']=JSON.stringify({ronbunDrafts:{t:'答案',u:''}});
+  ok('load: 旧版の下書きに最古の時刻を付ける', eq(APP.load().edits,{'rd:t':1}));
+  delete memStore['okinawa_edu_app_v3'];
+}
+
+(async()=>{
+section('cloudSync: 成功/失敗を正しく返す・クラウドの古い付箋に戻されない');
+{
+  const res=(o,status)=>({ok:!status,status:status||200,json:()=>Promise.resolve(o)});
+  let cloud={cards:{},bookmarks:['q:a','q:b'],recent:[]},down=false,saves=0;
+  const normalFetch=fetchImpl;
+  fetchImpl=(url,opts)=>{
+    if(down)return Promise.resolve(res({},503));
+    if(/upload/.test(url)){saves++;cloud=JSON.parse(opts.body.split('\r\n\r\n')[2].split('\r\n--')[0]);return Promise.resolve(res({}));}
+    return Promise.resolve(res(/alt=media/.test(url)?JSON.parse(JSON.stringify(cloud)):{files:[{id:'f1',name:'progress.json'}]}));
+  };
+  APP.__setToken(null);
+  ok('未ログインは false', await APP.cloudSync(true)===false);
+  APP.__setToken('test');freshStore({bookmarks:['q:a','q:b']});
+  APP.toggleBM('q','a');
+  ok('同期できたら true', await APP.cloudSync(true)===true);
+  ok('外した付箋が、手元にもクラウドにも残らない', eq(APP.__getStore().bookmarks,['q:b'])&&eq(cloud.bookmarks,['q:b']));
+  saves=0;const p1=APP.cloudSync(true),p2=APP.cloudSync(true);
+  ok('重なった同期は後追い1回にまとまり、結果を返す', (await p1)===true&&(await p2)===true&&saves===2);
+  saves=0;let late;const p3=APP.cloudSync(true);p3.then(()=>{late=APP.cloudSync(true);}); // 終わった直後に来た要求
+  for(let i=0;i<200&&!late;i++){await null;} await p3;await late;
+  ok('終わり際に来た同期も取りこぼさない', saves===2);
+  down=true;
+  ok('通信に失敗したら false', await APP.cloudSync(true)===false);
+  down=false;
+  ok('失敗の後も、次の同期はできる', await APP.cloudSync(true)===true);
+  APP.__setToken(null);fetchImpl=normalFetch;
+}
+
 // =========================== 結果 ===========================
 console.log('\n========================================');
 console.log(`  ${pass} passed, ${fail} failed`);
 if (fail) { console.log('  失敗: ' + fails.join(' / ')); process.exit(1); }
 console.log('  ✅ all green'); process.exit(0);
+})();
